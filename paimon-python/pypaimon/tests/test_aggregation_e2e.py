@@ -566,6 +566,55 @@ class AggregationMergeEngineE2ETest(unittest.TestCase):
             [{'id': 1, 'q': 6, 'r': None, 's': 7}],
         )
 
+        # NULL-containing sequence tuples strictly outside external delete intervals
+        # must still fold into 1 file instead of hitting the 32-stage limit.
+        bounded_null_table = self._create_rowkind_table(
+            'agg_rrod_multi_seq_nulls_bounded', pa_schema, {
+                'sequence.field': 'q,r',
+                'fields.s.aggregate-function': 'sum',
+                'aggregation.remove-record-on-delete': 'true',
+            }
+        )
+        self._write_rows(bounded_null_table, pa_schema, [
+            {'id': 2, 'q': 5, 'r': 9, 's': 0, 'op': '-D'},
+        ])
+        self._write_rows(bounded_null_table, pa_schema, [
+            {'id': 1, 'q': q, 'r': None, 's': 1, 'op': '+I'}
+            for q in range(100, 133)
+        ])
+        splits = bounded_null_table.new_read_builder().new_scan().plan().splits()
+        self.assertEqual(sum(len(s.files) for s in splits), 2)
+        self.assertEqual(
+            self._read_without_op(bounded_null_table, ['id', 'q', 'r', 's']),
+            [{'id': 1, 'q': 132, 'r': None, 's': 33}],
+        )
+
+        # Descending sequence sort-order (NULLs still first) respects (5, NULL) < (5, 9) < (4, NULL)
+        # while collapsing strictly trailing NULL inserts (-100..-132) into 1 file.
+        desc_table = self._create_rowkind_table('agg_rrod_multi_seq_desc_nulls', pa_schema, {
+            'sequence.field': 'q,r',
+            'sequence.field.sort-order': 'descending',
+            'fields.s.aggregate-function': 'sum',
+            'aggregation.remove-record-on-delete': 'true',
+        })
+        self._write_rows(desc_table, pa_schema, [
+            {'id': 1, 'q': 5, 'r': 9, 's': 0, 'op': '-D'},
+        ])
+        self._write_rows(desc_table, pa_schema, [
+            {'id': 1, 'q': 5, 'r': None, 's': 5, 'op': '+I'},
+            {'id': 1, 'q': 4, 'r': None, 's': 7, 'op': '+I'},
+            *[{'id': 3, 'q': -q, 'r': None, 's': 1, 'op': '+I'} for q in range(100, 133)],
+        ])
+        desc_splits = desc_table.new_read_builder().new_scan().plan().splits()
+        self.assertEqual(sum(len(s.files) for s in desc_splits), 3)
+        self.assertEqual(
+            self._read_without_op(desc_table, ['id', 'q', 'r', 's']),
+            [
+                {'id': 1, 'q': 4, 'r': None, 's': 7},
+                {'id': 3, 'q': -132, 'r': None, 's': 33},
+            ],
+        )
+
     @pytest.mark.usefixtures("python_catalog")
     def test_remove_record_on_delete_rejects_ignore_retract(self):
         pa_schema = pa.schema([

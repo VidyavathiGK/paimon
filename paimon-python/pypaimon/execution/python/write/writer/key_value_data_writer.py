@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
+from functools import cmp_to_key
 from typing import List, Optional, Tuple, Union
 
 import numpy as np
@@ -39,18 +40,39 @@ from pypaimon.execution.python.write.writer.write_buffer import WriteBuffer
 _MAX_DELETE_RESET_STAGES = 32
 
 
+def _compare_seq_in_sort_order(
+    a: tuple, b: tuple, ascending: bool = True
+) -> int:
+    """Compare sequence tuples in Arrow writer sort order (NULLs always first)."""
+    for va, vb in zip(a, b):
+        if va is None and vb is None:
+            continue
+        if va is None:
+            return -1
+        if vb is None:
+            return 1
+        if va != vb:
+            if ascending:
+                return -1 if va < vb else 1
+            return -1 if vb < va else 1
+    return 0
+
+
 def merge_seq_intervals(
-    intervals: List[Tuple[tuple, tuple]]
+    intervals: List[Tuple[tuple, tuple]],
+    ascending: bool = True,
 ) -> List[Tuple[tuple, tuple]]:
-    """Merge overlapping closed sequence-field intervals into disjoint sorted order."""
+    """Merge overlapping closed sequence-field intervals in writer sort order."""
     if not intervals:
         return []
-    ordered = sorted(intervals)
+    key_fn = cmp_to_key(lambda a, b: _compare_seq_in_sort_order(a, b, ascending))
+    ordered = sorted(intervals, key=lambda iv: (key_fn(iv[0]), key_fn(iv[1])))
     merged = [ordered[0]]
     for lo, hi in ordered[1:]:
         prev_lo, prev_hi = merged[-1]
-        if lo <= prev_hi:
-            merged[-1] = (prev_lo, hi if hi > prev_hi else prev_hi)
+        if _compare_seq_in_sort_order(lo, prev_hi, ascending) <= 0:
+            if _compare_seq_in_sort_order(hi, prev_hi, ascending) > 0:
+                merged[-1] = (prev_lo, hi)
         else:
             merged.append((lo, hi))
     return merged
@@ -64,30 +86,33 @@ def _comparable_seq_key(row_seq: tuple) -> tuple:
 def _delete_zone_key(
     row_seq: tuple,
     delete_intervals: Optional[List[Tuple[tuple, tuple]]],
+    ascending: bool = True,
 ) -> tuple:
     """Partition sequence positions relative to external delete intervals.
 
-    Positions strictly between delete intervals cannot cross an external
-    delete and can fold together, while positions inside a delete interval or
-    containing NULLs stay separated by sequence value.
+    Uses the writer's sequence sort order (NULLs first) so NULL-containing
+    positions strictly outside external delete intervals fold together.
     """
     if delete_intervals is None:
         return (1, _comparable_seq_key(row_seq))
     if not delete_intervals:
         return (0, None)
-    if any(v is None for v in row_seq):
-        return (3, _comparable_seq_key(row_seq))
 
     lo_idx = 0
     hi_idx = len(delete_intervals)
     while lo_idx < hi_idx:
         mid = (lo_idx + hi_idx) // 2
-        if delete_intervals[mid][1] < row_seq:
+        if _compare_seq_in_sort_order(
+            delete_intervals[mid][1], row_seq, ascending
+        ) < 0:
             lo_idx = mid + 1
         else:
             hi_idx = mid
-    if lo_idx < len(delete_intervals) and delete_intervals[lo_idx][0] <= row_seq:
-        return (2 * lo_idx + 1, row_seq)
+    if (lo_idx < len(delete_intervals)
+            and _compare_seq_in_sort_order(
+                delete_intervals[lo_idx][0], row_seq, ascending
+            ) <= 0):
+        return (2 * lo_idx + 1, _comparable_seq_key(row_seq))
     return (2 * lo_idx, None)
 
 
@@ -122,9 +147,10 @@ class KeyValueDataWriter(DataWriter):
         # paths that don't go through FileStoreWrite) don't accidentally
         # skip the merge step entirely.
         self._merge_function = merge_function or DeduplicateMergeFunction()
+        ascending = self._sequence_ascending()
         self._restored_delete_seq_ranges = (
             None if external_delete_seq_ranges is None
-            else merge_seq_intervals(external_delete_seq_ranges)
+            else merge_seq_intervals(external_delete_seq_ranges, ascending=ascending)
         )
         self._external_delete_seq_ranges = (
             None if self._restored_delete_seq_ranges is None
@@ -278,6 +304,9 @@ class KeyValueDataWriter(DataWriter):
         else:
             self._buffer.reset(pa.concat_tables(parts))
 
+    def _sequence_ascending(self) -> bool:
+        return py_options.sequence_field_sort_order_is_ascending(self.options)
+
     def _refresh_external_delete_ranges(self) -> None:
         refresher = getattr(self, '_delete_range_refresher', None)
         if refresher is None or self._external_delete_seq_ranges is None:
@@ -287,16 +316,19 @@ class KeyValueDataWriter(DataWriter):
             return
         new_snap_id, added_ranges = refresher(self._delete_seq_snapshot_id)
         self._delete_seq_snapshot_id = new_snap_id
+        ascending = self._sequence_ascending()
         if added_ranges is None:
             self._restored_delete_seq_ranges = None
             self._external_delete_seq_ranges = None
         elif added_ranges:
             if self._restored_delete_seq_ranges is not None:
                 self._restored_delete_seq_ranges = merge_seq_intervals(
-                    self._restored_delete_seq_ranges + added_ranges
+                    self._restored_delete_seq_ranges + added_ranges,
+                    ascending=ascending,
                 )
             self._external_delete_seq_ranges = merge_seq_intervals(
-                self._external_delete_seq_ranges + added_ranges
+                self._external_delete_seq_ranges + added_ranges,
+                ascending=ascending,
             )
 
     def _record_flushed_deletes(self, chunk: pa.Table) -> None:
@@ -316,8 +348,11 @@ class KeyValueDataWriter(DataWriter):
         if any(v is None for seq in del_seqs for v in seq):
             self._external_delete_seq_ranges = None
             return
+        ascending = self._sequence_ascending()
+        key_fn = cmp_to_key(lambda a, b: _compare_seq_in_sort_order(a, b, ascending))
+        ordered = sorted(del_seqs, key=key_fn)
         self._external_delete_seq_ranges = merge_seq_intervals(
-            ranges + [(min(del_seqs), max(del_seqs))]
+            ranges + [(ordered[0], ordered[-1])], ascending=ascending
         )
 
     def _write_chunk_and_track_deletes(self, chunk: pa.Table) -> None:
@@ -393,6 +428,7 @@ class KeyValueDataWriter(DataWriter):
         kind_col: str,
         sequence_fields: List[str],
         delete_intervals: Optional[List[Tuple[tuple, tuple]]] = None,
+        sequence_ascending: bool = True,
     ) -> List[List[dict]]:
         # Without a user sequence field, _SEQUENCE_NUMBER increases across commits so no
         # committed file can hold a DELETE between rows of this batch. With sequence.field,
@@ -403,7 +439,9 @@ class KeyValueDataWriter(DataWriter):
             cur_zone = None
             for row in run:
                 row_seq = tuple(row[f] for f in sequence_fields)
-                zone = _delete_zone_key(row_seq, delete_intervals)
+                zone = _delete_zone_key(
+                    row_seq, delete_intervals, ascending=sequence_ascending
+                )
                 if cur_group and zone != cur_zone:
                     seq_groups.append(cur_group)
                     cur_group = []
@@ -455,6 +493,9 @@ class KeyValueDataWriter(DataWriter):
         sequence_fields = (
             py_options.sequence_field(self.options) if preserve_reset else []
         )
+        sequence_ascending = (
+            self._sequence_ascending() if sequence_fields else True
+        )
         delete_intervals = getattr(self, '_external_delete_seq_ranges', None)
 
         per_key_folded: List[List[dict]] = []
@@ -468,7 +509,8 @@ class KeyValueDataWriter(DataWriter):
             run = rows[i:j]
             segments = (
                 self._split_run_for_delete_reset(
-                    run, kind_col, sequence_fields, delete_intervals)
+                    run, kind_col, sequence_fields,
+                    delete_intervals, sequence_ascending)
                 if preserve_reset and len(run) > 1
                 else [run]
             )

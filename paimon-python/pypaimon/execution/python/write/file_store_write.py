@@ -644,7 +644,9 @@ class FileStoreWrite:
                 return True, None
             lo_vals.append(lo)
             hi_vals.append(hi)
-        return True, (tuple(lo_vals), tuple(hi_vals))
+        if py_options.sequence_field_sort_order_is_ascending(self.options):
+            return True, (tuple(lo_vals), tuple(hi_vals))
+        return True, (tuple(hi_vals), tuple(lo_vals))
 
     def _refresh_bucket_delete_seq_ranges(
         self, partition: Tuple, bucket: int, since_snapshot_id: int
@@ -696,7 +698,10 @@ class FileStoreWrite:
                         if seq_range is None:
                             return latest.id, None
                         new_intervals.append(seq_range)
-        return latest.id, merge_seq_intervals(new_intervals)
+        return latest.id, merge_seq_intervals(
+            new_intervals,
+            ascending=py_options.sequence_field_sort_order_is_ascending(self.options),
+        )
 
     def _load_seq_number_stats(self, partition: Tuple) -> dict:
         # Overwrite ignores previous files, like Java's ignorePreviousFiles.
@@ -742,9 +747,10 @@ class FileStoreWrite:
                             entry.bucket, []
                         ).append(seq_range)
         if hasattr(self, '_bucket_delete_seq_ranges'):
+            ascending = py_options.sequence_field_sort_order_is_ascending(self.options)
             delete_ranges = {b: None for b in unbounded_delete_buckets}
             for b, ivals in delete_intervals_by_bucket.items():
-                delete_ranges[b] = merge_seq_intervals(ivals)
+                delete_ranges[b] = merge_seq_intervals(ivals, ascending=ascending)
             self._bucket_delete_seq_ranges[partition] = delete_ranges
             self._delete_range_snapshot_ids[partition] = (
                 restored_snap.id if restored_snap is not None else 0

@@ -676,6 +676,19 @@ class WriteMergeBufferTest(unittest.TestCase):
         writer_qr._flush_all()
         self.assertEqual(len(writer_qr.written_chunks), 2)
 
+        # 33 NULL-containing rows strictly past (5, 9) fold into 1 chunk (not 33 stages).
+        writer_qr_outside = _Harness(mf_qr)
+        writer_qr_outside.options = options_qr
+        writer_qr_outside._external_delete_seq_ranges = [((5, 9), (5, 9))]
+        writer_qr_outside._buffer.append(pa.Table.from_pylist([
+            {'_KEY_id': 1, '_SEQUENCE_NUMBER': idx + 1, '_VALUE_KIND': RowKind.INSERT.value,
+             'id': 1, 'q': 100 + idx, 'r': None, 's': 1}
+            for idx in range(33)
+        ], schema=schema_qr))
+        writer_qr_outside._flush_all()
+        self.assertEqual(len(writer_qr_outside.written_chunks), 1)
+        self.assertEqual(writer_qr_outside.written_chunks[0].column('s').to_pylist(), [33])
+
         schema_q = pa.schema([
             pa.field('_KEY_id', pa.int64(), nullable=False),
             pa.field('_SEQUENCE_NUMBER', pa.int64(), nullable=False),
